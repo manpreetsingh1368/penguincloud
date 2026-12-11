@@ -1,0 +1,15 @@
+[package]
+name = "penguincloud-crypto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+
+[dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
+penguincloud-protocol = { path = "../penguincloud-protocol" }
+rand = "0.8"
+tempfile = "3"
+zeroize = "1"
+
+[dev-dependencies]
+sha2 = "0.10"
