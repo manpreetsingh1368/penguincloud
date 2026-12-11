@@ -282,7 +282,18 @@ rustup target add x86_64-unknown-linux-musl
 
 The package and its SHA-256 checksum are written to `target/packages/`.
 
-### Desktop integration
+## GNOME desktop integration (Milestone 6)
+
+Install the m6 test package and open **PenguinCloud** from the app launcher.
+The GTK settings window configures development credentials and shows live
+sync status from the systemd user service. **Connect and Start at Login**
+enables background startup for your user. **Pause Sync** stops it and
+disables startup. The Files controls open or bookmark your sync folder.
+
+The desktop profile is stored under `${XDG_CONFIG_HOME:-$HOME/.config}/penguincloud/sync.json`
+and contains local file paths, including paths to the private credentials.
+The daemon keeps its existing command-line mode for the same development
+relay. See the [desktop and two-VM walkthrough](docs/two-vm-test.md).
 
 Milestone 6 keeps the sync folder as a regular Linux directory. Files on
 demand and placeholder hydration remain future work and would use a

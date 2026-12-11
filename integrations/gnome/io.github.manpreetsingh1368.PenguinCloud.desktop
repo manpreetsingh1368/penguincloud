@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PenguinCloud
+Comment=Manage encrypted file sync
+Exec=penguincloud-settings
+Icon=folder-remote
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=true

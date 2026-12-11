@@ -73,5 +73,7 @@ limits a scan to 4,096 entries. While the relay is unavailable, unsynced
 edits remain in the working folder and are scanned when it returns.
 
 Filesystem notifications trigger early passes. Periodic scans handle
-missed notifications and discover remote changes. Desktop integration
-and automatic user-service startup belong to Milestone 6.
+missed notifications and discover remote changes. The Milestone 6 desktop package adds a systemd user unit and GTK settings.
+The daemon reports readiness, reconciliation status, and retries to
+systemd. The desktop reads status and controls the service through
+systemctl on the user bus. See the [desktop walkthrough](two-vm-test.md).

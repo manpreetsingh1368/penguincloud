@@ -1,0 +1,362 @@
+#!/usr/bin/python3
+"""GNOME settings for the PenguinCloud user service."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gio, GLib, Gtk
+
+
+APPLICATION = "io.github.manpreetsingh1368.PenguinCloud"
+SERVICE = "penguincloud-sync.service"
+DAEMON = "/usr/bin/penguincloud-sync"
+CONFIG_LIMIT = 16 * 1024
+
+
+def xdg_location(variable, fallback):
+    candidate = Path(os.environ.get(variable, ""))
+    return candidate if candidate.is_absolute() else Path.home() / fallback
+
+
+def config_base():
+    return xdg_location("XDG_CONFIG_HOME", ".config")
+
+
+def profile_path():
+    return config_base() / "penguincloud" / "sync.json"
+
+
+def defaults():
+    return {
+        "endpoint": "http://127.0.0.1:8080",
+        "root": str(Path.home() / "PenguinCloud"),
+        "state": str(xdg_location("XDG_STATE_HOME", ".local/state") / "penguincloud"),
+        "token_file": "",
+        "vault_key_file": "",
+    }
+
+
+def load_profile():
+    try:
+        with profile_path().open("rb") as stream:
+            raw = stream.read(CONFIG_LIMIT + 1)
+    except FileNotFoundError:
+        return defaults()
+    if len(raw) > CONFIG_LIMIT:
+        raise ValueError("Profile is too large")
+    profile = json.loads(raw)
+    if not isinstance(profile, dict) or set(profile) != set(defaults()):
+        raise ValueError("Profile has invalid fields")
+    if not all(isinstance(value, str) for value in profile.values()):
+        raise ValueError("Profile has invalid values")
+    return profile
+
+
+def stage_file(destination, contents, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".penguincloud-", delete=False) as temporary:
+        path = Path(temporary.name)
+        try:
+            temporary.write(contents)
+            temporary.flush()
+            os.fchmod(temporary.fileno(), mode)
+            os.fsync(temporary.fileno())
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    return path
+
+
+def add_bookmark(folder):
+    uri = folder.as_uri().encode("ascii")
+    for gtk_version in ("gtk-3.0", "gtk-4.0"):
+        directory = config_base() / gtk_version
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = directory / ".penguin-drive.lock"
+        with os.fdopen(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "wb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            destination = directory / "bookmarks"
+            try:
+                with os.fdopen(os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                    metadata = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(metadata.st_mode):
+                        raise OSError("Bookmarks must be a regular file")
+                    data = stream.read(512 * 1024 + 1)
+                    mode = stat.S_IMODE(metadata.st_mode) & 0o777
+            except FileNotFoundError:
+                metadata, data, mode = None, b"", 0o600
+            if len(data) > 512 * 1024:
+                raise ValueError("Bookmark file is too large")
+            if any(line.split() and line.split()[0].rstrip(b"/") == uri for line in data.splitlines()):
+                continue
+            separator = b"\n" if data and not data.endswith(b"\n") else b""
+            staged = stage_file(destination, data + separator + uri + b" PenguinCloud\n", mode)
+            try:
+                try:
+                    current = destination.lstat()
+                except FileNotFoundError:
+                    current = None
+                if (current is None) != (metadata is None) or (
+                    current is not None and
+                    (current.st_ino, current.st_dev, current.st_mtime_ns, current.st_size) !=
+                    (metadata.st_ino, metadata.st_dev, metadata.st_mtime_ns, metadata.st_size)
+                ):
+                    raise OSError("Bookmarks changed while saving")
+                staged.replace(destination)
+            finally:
+                staged.unlink(missing_ok=True)
+
+
+def run_command(args, done):
+    try:
+        process = Gio.Subprocess.new(args, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+    except GLib.Error:
+        done(False, "")
+        return
+
+    def finished(command, result):
+        try:
+            _, output, _ = command.communicate_utf8_finish(result)
+        except GLib.Error:
+            done(False, "")
+            return
+        done(command.get_successful(), output or "")
+
+    process.communicate_utf8_async(None, None, finished)
+
+
+def systemctl(arguments, done):
+    run_command(["systemctl", "--user", "--no-ask-password", *arguments], done)
+
+
+class SettingsWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="PenguinCloud")
+        self.set_default_size(560, 420)
+        self.busy = False
+        self.refresh_pending = False
+        self.active = False
+        self.entries = {}
+        self.closed = False
+        self.chooser = None
+
+        scroll = Gtk.ScrolledWindow()
+        self.set_child(scroll)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(body, f"set_margin_{side}")(20)
+        scroll.set_child(body)
+
+        self.status = Gtk.Label(label="Checking sync status…", xalign=0, wrap=True)
+        self.status.add_css_class("title-3")
+        body.append(self.status)
+        self.startup = Gtk.Label(xalign=0)
+        self.startup.add_css_class("dim-label")
+        body.append(self.startup)
+
+        folder_actions = Gtk.Box(spacing=8)
+        folder_actions.append(self.button("Open Folder", self.open_folder))
+        folder_actions.append(self.button("Bookmark in Files", self.bookmark_folder))
+        self.sync_button = self.button("Sync Now", self.sync_now)
+        self.sync_button.set_sensitive(False)
+        folder_actions.append(self.sync_button)
+        body.append(folder_actions)
+        body.append(Gtk.Separator())
+
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10)
+        body.append(grid)
+        for row, (key, label, chooser) in enumerate((
+            ("endpoint", "Relay address", None),
+            ("root", "Sync folder", Gtk.FileChooserAction.SELECT_FOLDER),
+            ("state", "Local state folder", Gtk.FileChooserAction.SELECT_FOLDER),
+            ("token_file", "Development token file", Gtk.FileChooserAction.OPEN),
+            ("vault_key_file", "Vault key file", Gtk.FileChooserAction.OPEN),
+        )):
+            caption = Gtk.Label(label=label, xalign=0)
+            entry = Gtk.Entry(hexpand=True)
+            caption.set_mnemonic_widget(entry)
+            self.entries[key] = entry
+            grid.attach(caption, 0, row, 1, 1)
+            grid.attach(entry, 1, row, 1, 1)
+            if chooser is not None:
+                button = self.button("Browse…", lambda _, field=entry, action=chooser: self.choose(field, action))
+                button.update_property([Gtk.AccessibleProperty.LABEL], [f"Browse for {label.lower()}"])
+                grid.attach(button, 2, row, 1, 1)
+
+        controls = Gtk.Box(spacing=8)
+        self.save_button = self.button("Connect and Start at Login", self.save)
+        self.save_button.add_css_class("suggested-action")
+        controls.append(self.save_button)
+        self.pause_button = self.button("Pause Sync", self.pause)
+        controls.append(self.pause_button)
+        body.append(controls)
+
+        self.message = Gtk.Label(xalign=0, wrap=True)
+        body.append(self.message)
+        try:
+            profile = load_profile()
+        except (OSError, ValueError):
+            profile = defaults()
+            self.message.set_text("Could not read the saved profile. Check the settings before connecting.")
+        for key, value in profile.items():
+            self.entries[key].set_text(value)
+
+        self.connect("close-request", self.on_close)
+        self.timer = GLib.timeout_add_seconds(2, self.refresh)
+        self.refresh()
+
+    def on_close(self, _window):
+        self.closed = True
+        GLib.source_remove(self.timer)
+        return False
+
+    @staticmethod
+    def button(label, action):
+        button = Gtk.Button(label=label)
+        button.connect("clicked", action)
+        return button
+
+    def choose(self, entry, action):
+        if self.chooser is not None:
+            return
+        dialog = Gtk.FileChooserNative.new("Choose a PenguinCloud path", self, action, "Select", "Cancel")
+
+        def selected(widget, response):
+            if response == Gtk.ResponseType.ACCEPT:
+                file = widget.get_file()
+                if file and file.get_path() is not None:
+                    entry.set_text(file.get_path())
+            widget.destroy()
+            self.chooser = None
+
+        self.chooser = dialog
+        dialog.connect("response", selected)
+        dialog.show()
+
+    def refresh(self):
+        if not self.refresh_pending:
+            self.refresh_pending = True
+            systemctl(["show", "--property=LoadState,ActiveState,UnitFileState,StatusText", SERVICE], self.show_status)
+        return GLib.SOURCE_CONTINUE
+
+    def show_status(self, success, output):
+        self.refresh_pending = False
+        if self.closed:
+            return
+        fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        current, installation = fields.get("ActiveState"), fields.get("UnitFileState")
+        self.active = success and current in ("active", "reloading")
+        if not success:
+            label = "User service is unavailable"
+        elif fields.get("LoadState") == "not-found":
+            label = "Sync service is not installed"
+        elif self.active:
+            label = fields.get("StatusText") or "Sync is running"
+        elif current == "failed":
+            label = "Sync failed to start. Check the profile and user service log."
+        elif current == "activating":
+            label = "Starting sync…"
+        else:
+            label = "Sync is paused"
+        self.status.set_text(label)
+        self.startup.set_text("Starts at login" if installation in ("enabled", "enabled-runtime") else "")
+        self.sync_button.set_sensitive(self.active and not self.busy)
+
+    def set_busy(self, busy):
+        self.busy = busy
+        self.save_button.set_sensitive(not busy)
+        self.pause_button.set_sensitive(not busy)
+        self.sync_button.set_sensitive(self.active and not busy)
+
+    def save(self, _button):
+        values = {key: entry.get_text() for key, entry in self.entries.items()}
+        try:
+            path = profile_path()
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            contents = json.dumps(values, ensure_ascii=False).encode("utf-8") + b"\n"
+            staged = stage_file(path, contents)
+        except (OSError, UnicodeError):
+            self.message.set_text("Could not write the sync profile.")
+            return
+        self.set_busy(True)
+
+        def checked(success, _output):
+            try:
+                if not success:
+                    self.finish(False, "", "Check the loopback address and private credential files. An existing state folder must match this vault, endpoint, and sync folder.")
+                    return
+                if self.closed:
+                    return
+                staged.replace(path)
+            except OSError:
+                self.finish(False, "", "Could not save the sync profile.")
+                return
+            finally:
+                staged.unlink(missing_ok=True)
+
+            def enabled(success, _output):
+                if success:
+                    systemctl(["restart", SERVICE], lambda ok, text: self.finish(ok, text, "Profile saved. The sync service could not start."))
+                else:
+                    self.finish(False, "", "Profile saved. Could not enable the user service.")
+
+            def reloaded(success, _output):
+                if success:
+                    systemctl(["enable", SERVICE], enabled)
+                else:
+                    self.finish(False, "", "Profile saved. Could not reload the user service manager.")
+
+            systemctl(["daemon-reload"], reloaded)
+
+        run_command([DAEMON, "--check-config", str(staged)], checked)
+
+    def pause(self, _button):
+        self.set_busy(True)
+        systemctl(["disable", "--now", SERVICE], lambda ok, text: self.finish(ok, text, "Could not pause the user service."))
+
+    def sync_now(self, _button):
+        self.set_busy(True)
+        systemctl(["kill", "--kill-whom=main", "--signal=SIGUSR1", SERVICE], lambda ok, text: self.finish(ok, text, "Could not request a sync."))
+
+    def finish(self, success, _output, failure):
+        if not self.closed:
+            self.message.set_text("" if success else failure)
+            self.set_busy(False)
+            self.refresh()
+
+    def folder(self):
+        folder = Path(self.entries["root"].get_text())
+        if not folder.is_absolute():
+            raise ValueError("Folder path must be absolute")
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return folder
+
+    def open_folder(self, _button):
+        try:
+            Gio.AppInfo.launch_default_for_uri(self.folder().as_uri(), None)
+            self.message.set_text("")
+        except (OSError, ValueError, GLib.Error):
+            self.message.set_text("Could not open the sync folder.")
+
+    def bookmark_folder(self, _button):
+        try:
+            add_bookmark(self.folder())
+            self.message.set_text("The sync folder is bookmarked in Files.")
+        except (OSError, ValueError):
+            self.message.set_text("Could not write the Files bookmark. You can open the folder and press Ctrl+D.")
+
+
+def main():
+    app = Gtk.Application(application_id=APPLICATION)
+    app.connect("activate", lambda instance: (instance.get_active_window() or SettingsWindow(instance)).present())
+    return app.run(None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -7,20 +7,19 @@ The relay and the tunnel both listen on loopback.
 
 ## Install on both VMs
 
-Copy `penguincloud-test_0.1.0~m5.2_amd64.deb` and its `.sha256` file to both
+Copy `penguincloud-test_0.1.0~m6.1_amd64.deb` and its `.sha256` file to both
 VMs. Run these commands from the directory containing both files.
 
 ```sh
-sha256sum -c penguincloud-test_0.1.0~m5.2_amd64.deb.sha256
-sudo apt install ./penguincloud-test_0.1.0~m5.2_amd64.deb
+sha256sum -c penguincloud-test_0.1.0~m6.1_amd64.deb.sha256
+sudo apt install ./penguincloud-test_0.1.0~m6.1_amd64.deb
 ```
 
-The package installs `penguincloud-relay` and `penguincloud-sync`. Run them
-as your test user. Installation does not generate secrets or start services.
-Update both daemons and the relay together when replacing the older
-`m5.1` package. The new package reads previously synced data and writes
-v2 PCFL objects. The older package cannot read those new objects.
-The binaries are statically linked. The VMs do not need Rust or a compiler.
+The package installs a **PenguinCloud** app launcher, a systemd user
+service, and terminal commands for the relay and daemon. Installation does
+not start either program. The VMs do not need Rust or a compiler. If
+upgrading from m5.1, use the current package on both clients and the relay
+before writing new revisions. Existing snapshots remain readable.
 
 ## VM A. Set up the relay
 
@@ -85,20 +84,33 @@ Leave the tunnel running in that terminal. This forwards VM B's loopback
 port 18080 to the relay's loopback port 8080 on VM A.
 [Ubuntu OpenSSH manual](https://manpages.ubuntu.com/manpages/noble/man1/ssh.1.html)
 
-## Both VMs. Start a daemon and sync a file
+## Both VMs. Connect PenguinCloud
 
-In a new terminal on **each** VM, set `sync_port=8080` on VM A or
-`sync_port=18080` on VM B. Run the daemon in the foreground.
+Open **PenguinCloud** in the app launcher. If you installed over an earlier
+package during this login, you can refresh the user service first.
 
 ```sh
-sync_port=8080  # Set to 18080 on VM B.
-test_config="$HOME/.config/penguincloud-vm-test"
-PENGUINCLOUD_SYNC_ROOT="$HOME/PenguinCloud-VM-Test" \
-PENGUINCLOUD_SYNC_STATE="$HOME/.local/state/penguincloud-vm-test" \
-PENGUINCLOUD_SYNC_ENDPOINT="http://127.0.0.1:$sync_port" \
-PENGUINCLOUD_SYNC_TOKEN_FILE="$test_config/token" \
-PENGUINCLOUD_SYNC_KEY_FILE="$test_config/vault.key" \
-  penguincloud-sync
+systemctl --user daemon-reload
+```
+
+On **VM A**, set the relay address to `http://127.0.0.1:8080`. On **VM B**,
+set it to `http://127.0.0.1:18080`. Select the token and vault key files in
+`~/.config/penguincloud-vm-test/`. The default sync folder is
+`~/PenguinCloud`. For an isolated test, enter `PenguinCloud-VM-Test` under
+your home directory as an absolute path and choose a separate local state
+directory if you already use the default.
+
+Click **Connect and Start at Login**. The window shows whether sync is up
+to date or retrying. **Open Folder** opens your sync folder in Files, and
+**Bookmark in Files** adds it to the sidebar. **Sync Now** requests an
+immediate pass. **Pause Sync** stops the service and disables startup
+until you reconnect. Keep the relay and VM B's SSH tunnel running.
+
+To inspect the daemon from a terminal, run:
+
+```sh
+systemctl --user status penguincloud-sync.service
+journalctl --user -u penguincloud-sync.service -n 30
 ```
 
 In a separate VM A terminal, write a test file. Within a periodic sync
@@ -119,6 +131,6 @@ Try these next.
    tunnel. Each main file should keep its local value. The other value should
    appear under `PenguinCloud Conflicts/<revision-id>/hello.txt`.
 
-Use Ctrl+C in the foreground terminals to stop the daemons, tunnel, and
-relay. The test files, state, and keys persist. The development relay has a
+Use **Pause Sync** to stop the user services and Ctrl+C in the foreground
+terminals to stop the tunnel and relay. The test files, state, and keys persist. The development relay has a
 128-object limit, and the daemon does not propagate remote deletions.

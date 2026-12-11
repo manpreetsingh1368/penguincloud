@@ -8,7 +8,7 @@ target=x86_64-unknown-linux-musl
 build_dir="$root/target"
 output="$build_dir/packages"
 package=penguincloud-test
-version=0.1.0~m5.2
+version=0.1.0~m6.1
 architecture=amd64
 filename="${package}_${version}_${architecture}.deb"
 
@@ -22,7 +22,8 @@ mkdir -p "$output"
 staging=$(mktemp -d "$output/.build.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 tree="$staging/tree"
-install -d -m 0755 "$tree/DEBIAN" "$tree/usr/bin" "$tree/usr/share/doc/$package"
+install -d -m 0755 "$tree/DEBIAN" "$tree/usr/bin" "$tree/usr/share/doc/$package" \
+    "$tree/usr/share/applications" "$tree/usr/lib/systemd/user"
 
 install_binary() {
     binary=$1
@@ -39,6 +40,9 @@ install_binary() {
 
 install_binary "$build_dir/$target/release/cloud-server" penguincloud-relay
 install_binary "$build_dir/$target/release/linux-daemon" penguincloud-sync
+install -m 0755 integrations/gnome/penguincloud-settings "$tree/usr/bin/penguincloud-settings"
+install -m 0644 integrations/gnome/io.github.manpreetsingh1368.PenguinCloud.desktop "$tree/usr/share/applications/"
+install -m 0644 integrations/gnome/penguincloud-sync.service "$tree/usr/lib/systemd/user/"
 install -m 0644 docs/two-vm-test.md "$tree/usr/share/doc/$package/two-vm-test.md"
 install -m 0644 LICENSE "$tree/usr/share/doc/$package/copyright"
 
@@ -49,10 +53,11 @@ Section: net
 Priority: optional
 Architecture: $architecture
 Maintainer: PenguinCloud local builds <root@localhost>
+Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, systemd, dbus-user-session
 Installed-Size: $(du -sk "$tree/usr" | cut -f1)
-Description: PenguinCloud development relay and sync daemon
- Static Linux executables for testing encrypted sync on two amd64 Ubuntu VMs.
- Includes the manual SSH tunnel and sync test guide.
+Description: PenguinCloud desktop sync test package
+ Development relay, sync daemon, and GNOME settings for amd64 Ubuntu.
+ Includes a systemd user service and an SSH tunnel test guide.
 CONTROL
 
 dpkg-deb --root-owner-group --build "$tree" "$staging/$filename"
