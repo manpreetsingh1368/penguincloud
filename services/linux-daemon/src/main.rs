@@ -2,7 +2,7 @@
 
 use std::{
     env, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         Arc,
@@ -14,8 +14,9 @@ use std::{
 
 use linux_daemon::{Daemon, Error, Settings};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use sd_notify::NotifyState;
 use signal_hook::{
-    consts::{SIGINT, SIGTERM},
+    consts::{SIGINT, SIGTERM, SIGUSR1},
     flag,
 };
 
@@ -32,18 +33,25 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(%error, "sync daemon stopped");
-            ExitCode::FAILURE
+            if matches!(error, Error::Configuration | Error::State) {
+                ExitCode::from(78)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
 
 fn run() -> Result<(), Error> {
-    let once = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => false,
-        [option] if option == "--once" => true,
+    let (settings, once) = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => (settings()?, false),
+        [option] if option == "--once" => (settings()?, true),
+        [option] if option == "--desktop" => (Settings::from_file(&desktop_profile()?)?, false),
+        [option, path] if option == "--check-config" => {
+            return Settings::from_file(Path::new(path))?.validate();
+        }
         _ => return Err(Error::Configuration),
     };
-    let settings = settings()?;
     let root = settings.root.clone();
     let mut daemon = Daemon::open(settings)?;
     if once {
@@ -51,8 +59,10 @@ fn run() -> Result<(), Error> {
     }
 
     let stop = Arc::new(AtomicBool::new(false));
+    let sync_now = Arc::new(AtomicBool::new(false));
     flag::register(SIGTERM, stop.clone())?;
     flag::register(SIGINT, stop.clone())?;
+    flag::register(SIGUSR1, sync_now.clone())?;
 
     let (wake, events) = mpsc::sync_channel(1);
     let mut watcher = RecommendedWatcher::new(
@@ -73,15 +83,20 @@ fn run() -> Result<(), Error> {
     }
 
     tracing::info!(notifications = watcher.is_some(), "sync daemon started");
+    let _ = sd_notify::notify(&[NotifyState::Ready, NotifyState::Status("Starting sync")]);
     let mut backoff = Duration::from_secs(1);
     while !stop.load(Ordering::Relaxed) {
+        let _ = sd_notify::notify(&[NotifyState::Status("Syncing")]);
         let wait = match daemon.reconcile_until(&stop) {
             Ok(()) => {
+                let _ = sd_notify::notify(&[NotifyState::Status("Up to date")]);
                 backoff = Duration::from_secs(1);
                 POLL_INTERVAL
             }
             Err(error) => {
                 tracing::warn!(%error, retry_in_seconds = backoff.as_secs(), "reconciliation failed");
+                let status = format!("{error}. Retrying in {} seconds", backoff.as_secs());
+                let _ = sd_notify::notify(&[NotifyState::Status(&status)]);
                 let delay = backoff;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 delay
@@ -92,7 +107,7 @@ fn run() -> Result<(), Error> {
         let next_pass = Instant::now() + wait;
         while !stop.load(Ordering::Relaxed) {
             let remaining = next_pass.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if remaining.is_zero() || sync_now.swap(false, Ordering::Relaxed) {
                 break;
             }
             let timeout = remaining.min(Duration::from_millis(500));
@@ -113,7 +128,22 @@ fn run() -> Result<(), Error> {
             }
         }
     }
+    let _ = sd_notify::notify(&[NotifyState::Stopping, NotifyState::Status("Stopping sync")]);
     Ok(())
+}
+
+fn desktop_profile() -> Result<PathBuf, Error> {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".config"))
+        })
+        .map(|path| path.join("penguincloud/sync.json"))
+        .ok_or(Error::Configuration)
 }
 
 fn settings() -> Result<Settings, Error> {

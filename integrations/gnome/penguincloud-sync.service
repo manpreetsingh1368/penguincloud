@@ -1,0 +1,18 @@
+[Unit]
+Description=PenguinCloud file sync
+ConditionPathExists=%E/penguincloud/sync.json
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/penguincloud-sync --desktop
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=5
+TimeoutStartSec=20
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

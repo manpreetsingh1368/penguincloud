@@ -19,6 +19,8 @@ use crate::{
 };
 
 /// Local paths and loopback endpoint for a development vault.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     pub root: PathBuf,
     pub state: PathBuf,
@@ -37,26 +39,55 @@ pub struct Daemon {
     root: PathBuf,
 }
 
-impl Daemon {
-    pub fn open(settings: Settings) -> Result<Self> {
+impl Settings {
+    /// Read a private JSON profile containing paths to the development credentials.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let bytes = read_secret(path, 16 * 1024)?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::Configuration)
+    }
+
+    /// Validate a candidate desktop profile without opening it for sync or changing local data.
+    pub fn validate(&self) -> Result<()> {
+        let (remote, vault) = self.credentials()?;
+        let root = prospective_path(&self.root)?;
+        let state = prospective_path(&self.state)?;
+        self.validate_layout(&root, &state)?;
+        match fs::symlink_metadata(&self.state) {
+            Ok(_) if !private_directory(&self.state)? => return Err(Error::Configuration),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        State::validate_existing(&state, &root, remote.endpoint(), vault.fingerprint())
+    }
+
+    fn validate_layout(&self, root: &Path, state: &Path) -> Result<()> {
+        if root.starts_with(state)
+            || state.starts_with(root)
+            || fs::canonicalize(&self.token_file)?.starts_with(root)
+            || fs::canonicalize(&self.vault_key_file)?.starts_with(root)
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(())
+    }
+
+    fn credentials(&self) -> Result<(Remote, Vault)> {
         if [
-            &settings.root,
-            &settings.state,
-            &settings.token_file,
-            &settings.vault_key_file,
+            &self.root,
+            &self.state,
+            &self.token_file,
+            &self.vault_key_file,
         ]
         .iter()
         .any(|path| !path.is_absolute())
         {
             return Err(Error::Configuration);
         }
-        let token = read_secret(&settings.token_file, 65)?;
+        let token = read_secret(&self.token_file, 65)?;
         let token = std::str::from_utf8(&token).map_err(|_| Error::Configuration)?;
-        let remote = Remote::new(
-            &settings.endpoint,
-            token.strip_suffix('\n').unwrap_or(token),
-        )?;
-        let key = read_secret(&settings.vault_key_file, 32)?;
+        let remote = Remote::new(&self.endpoint, token.strip_suffix('\n').unwrap_or(token))?;
+        let key = read_secret(&self.vault_key_file, 32)?;
         let mut vault_key = Zeroizing::new([0; 32]);
         if key.len() != vault_key.len() {
             return Err(Error::Configuration);
@@ -64,6 +95,41 @@ impl Daemon {
         vault_key.copy_from_slice(&key);
         let vault = Vault::new(vault_key);
 
+        Ok((remote, vault))
+    }
+}
+
+fn prospective_path(path: &Path) -> Result<PathBuf> {
+    if path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(Error::Configuration);
+    }
+    let mut ancestor = path;
+    loop {
+        match fs::canonicalize(ancestor) {
+            Ok(resolved) => {
+                let remainder = path
+                    .strip_prefix(ancestor)
+                    .map_err(|_| Error::Configuration)?;
+                return Ok(if remainder.as_os_str().is_empty() {
+                    resolved
+                } else {
+                    resolved.join(remainder)
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or(Error::Configuration)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+impl Daemon {
+    pub fn open(settings: Settings) -> Result<Self> {
+        let (remote, vault) = settings.credentials()?;
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -74,12 +140,8 @@ impl Daemon {
             .create(&settings.state)?;
         let root = fs::canonicalize(&settings.root)?;
         let scratch = fs::canonicalize(&settings.state)?;
-        if root.starts_with(&scratch)
-            || scratch.starts_with(&root)
-            || !private_directory(&settings.state)?
-            || fs::canonicalize(&settings.token_file)?.starts_with(&root)
-            || fs::canonicalize(&settings.vault_key_file)?.starts_with(&root)
-        {
+        settings.validate_layout(&root, &scratch)?;
+        if !private_directory(&settings.state)? {
             return Err(Error::Configuration);
         }
         let lock = exclusive_lock(&scratch.join("daemon.lock"))?;

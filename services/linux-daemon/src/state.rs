@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fs::File, path::Path};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
 use crate::{
     Error, Result,
@@ -51,15 +51,30 @@ impl State {
             "INSERT INTO identity VALUES (1, ?1, ?2, ?3) ON CONFLICT(slot) DO NOTHING",
             params![root, endpoint, fingerprint],
         )?;
-        let same: bool = db.query_row(
-            "SELECT root = ?1 AND endpoint = ?2 AND fingerprint = ?3 FROM identity WHERE slot = 1",
-            params![root, endpoint, fingerprint],
-            |row| row.get(0),
-        )?;
-        if !same {
-            return Err(Error::State);
-        }
+        validate_identity(&db, root, endpoint, fingerprint)?;
         Ok(Self { db, _lock: lock })
+    }
+
+    pub(crate) fn validate_existing(
+        directory: &Path,
+        root: &Path,
+        endpoint: &str,
+        fingerprint: Hash,
+    ) -> Result<()> {
+        let path = directory.join("sync.sqlite3");
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(Error::Configuration),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        validate_identity(
+            &db,
+            root.as_os_str().as_encoded_bytes(),
+            endpoint,
+            fingerprint,
+        )
     }
 
     pub(crate) fn revisions(&self) -> Result<Revisions> {
@@ -144,6 +159,23 @@ impl State {
         transaction.commit()?;
         Ok(())
     }
+}
+
+fn validate_identity(
+    db: &Connection,
+    root: &[u8],
+    endpoint: &str,
+    fingerprint: Hash,
+) -> Result<()> {
+    let same: bool = db.query_row(
+        "SELECT root = ?1 AND endpoint = ?2 AND fingerprint = ?3 FROM identity WHERE slot = 1",
+        params![root, endpoint, fingerprint],
+        |row| row.get(0),
+    )?;
+    if !same {
+        return Err(Error::State);
+    }
+    Ok(())
 }
 
 fn insert_revision(db: &Connection, revision: &Revision) -> Result<()> {

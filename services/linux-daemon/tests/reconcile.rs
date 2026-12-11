@@ -277,3 +277,42 @@ fn refuses_symlink_traversal_and_withheld_history() {
     assert!(matches!(bob.reconcile(), Err(Error::Rollback)));
     relay.stop(&runtime);
 }
+
+#[test]
+fn desktop_profile_validation_is_read_only_and_respects_existing_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path(), "desktop");
+    let endpoint = "http://127.0.0.1:8080";
+    let profile = temp.path().join("profile.json");
+    write_secret(
+        &profile,
+        &serde_json::to_vec(&serde_json::json!({
+            "root": workspace.root,
+            "state": workspace.state,
+            "endpoint": endpoint,
+            "token_file": workspace.token,
+            "vault_key_file": workspace.key,
+        }))
+        .unwrap(),
+    );
+
+    let settings = Settings::from_file(&profile).unwrap();
+    settings.validate().unwrap();
+    assert!(!workspace.root.exists());
+    assert!(!workspace.state.exists());
+    let _running = Daemon::open(settings).unwrap();
+    Settings::from_file(&profile).unwrap().validate().unwrap();
+
+    let other_key = temp.path().join("other-key");
+    write_secret(&other_key, &[1; 32]);
+    let mut mismatch = Settings::from_file(&profile).unwrap();
+    mismatch.vault_key_file = other_key;
+    assert!(matches!(mismatch.validate(), Err(Error::State)));
+
+    let mut unsafe_layout = Settings::from_file(&profile).unwrap();
+    unsafe_layout.root = temp.path().to_owned();
+    assert!(matches!(
+        unsafe_layout.validate(),
+        Err(Error::Configuration)
+    ));
+}
