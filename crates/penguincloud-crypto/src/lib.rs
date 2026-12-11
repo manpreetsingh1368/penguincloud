@@ -1,4 +1,4 @@
-//! Local authenticated encryption for the PenguinCloud version 1 file format.
+//! Local authenticated encryption for the PenguinCloud file format.
 //!
 //! Use an existing, trusted output directory. Both operations publish a new
 //! file after successfully processing the complete stream. Each operation
@@ -29,13 +29,18 @@ use std::{
     path::Path,
 };
 
+use aead_stream::{DecryptorBE32, EncryptorBE32};
 use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit, Tag};
+use chacha20poly1305::XChaCha20Poly1305;
 use rand::{RngCore, rngs::OsRng};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 pub use penguincloud_protocol::MAX_PLAINTEXT_BYTES;
-use penguincloud_protocol::{HEADER_BYTES, Header, HeaderError};
+use penguincloud_protocol::{
+    FILE_TAG_BYTES, FileSuite, HEADER_BYTES, Header, HeaderError, MAX_HEADER_BYTES,
+    STREAM_NONCE_BYTES,
+};
 
 /// A file-version key. Store it in a trusted key store or wrap it for persistence.
 pub struct FileKey(Zeroizing<[u8; 32]>);
@@ -59,10 +64,6 @@ impl FileKey {
             .try_fill_bytes(key.as_mut())
             .map_err(|_| CryptoError::KeyGeneration)?;
         Ok(Self(key))
-    }
-
-    fn cipher(&self) -> Aes256Gcm {
-        Aes256Gcm::new(self.expose_secret().into())
     }
 }
 
@@ -129,9 +130,13 @@ pub fn encrypt(
 ) -> Result<FileKey, CryptoError> {
     let header = Header::new(plaintext_len)?;
     let key = FileKey::generate()?;
+    let mut nonce = [0; STREAM_NONCE_BYTES];
+    OsRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| CryptoError::KeyGeneration)?;
     let destination = destination.as_ref();
     let mut staged = stage(destination)?;
-    encrypt_records(&mut source, &mut staged, &header, &key)?;
+    encrypt_stream(&mut source, &mut staged, &header, &key, &nonce)?;
     publish(staged, destination)?;
     Ok(key)
 }
@@ -151,43 +156,114 @@ pub fn decrypt(
 
     let destination = destination.as_ref();
     let mut staged = stage(destination)?;
-    let mut buffer = Zeroizing::new(vec![0; header.chunk_len(0)]);
-    let cipher = key.cipher();
-    for index in header.chunk_indices() {
-        let chunk = &mut buffer[..header.chunk_len(index)];
-        let mut tag = Tag::default();
-        read_exact(&mut source, chunk)?;
-        read_exact(&mut source, &mut tag)?;
-        let (nonce, aad) = header.record_context(index);
-        cipher
-            .decrypt_inout_detached((&nonce).into(), &aad, chunk.into(), &tag)
-            .map_err(|_| CryptoError::AuthenticationFailed)?;
-        staged.write_all(chunk)?;
+    match header.suite() {
+        FileSuite::LegacyAesGcm => decrypt_legacy(&mut source, &mut staged, &header, key)?,
+        FileSuite::StreamXChaCha20 => decrypt_stream(&mut source, &mut staged, &header, key)?,
     }
     expect_eof(&mut source)?;
     publish(staged, destination)
 }
 
-fn encrypt_records(
+fn encrypt_stream(
+    source: &mut impl Read,
+    destination: &mut impl Write,
+    header: &Header,
+    key: &FileKey,
+    nonce: &[u8; STREAM_NONCE_BYTES],
+) -> Result<(), CryptoError> {
+    let aad = stream_header(header, nonce);
+    destination.write_all(&aad)?;
+    let mut stream =
+        EncryptorBE32::<XChaCha20Poly1305>::new(key.expose_secret().into(), nonce.into());
+    let mut buffer = Zeroizing::new(Vec::with_capacity(header.chunk_len(0) + FILE_TAG_BYTES));
+    let last = header.chunk_indices().end - 1;
+
+    for index in 0..last {
+        buffer.resize(header.chunk_len(index), 0);
+        read_exact(source, &mut buffer)?;
+        stream
+            .encrypt_next_in_place(&aad, &mut *buffer)
+            .map_err(|_| CryptoError::EncryptionFailed)?;
+        destination.write_all(&buffer)?;
+    }
+    buffer.resize(header.chunk_len(last), 0);
+    read_exact(source, &mut buffer)?;
+    expect_eof(source)?;
+    stream
+        .encrypt_last_in_place(&aad, &mut *buffer)
+        .map_err(|_| CryptoError::EncryptionFailed)?;
+    destination.write_all(&buffer)?;
+    Ok(())
+}
+
+fn decrypt_stream(
     source: &mut impl Read,
     destination: &mut impl Write,
     header: &Header,
     key: &FileKey,
 ) -> Result<(), CryptoError> {
-    destination.write_all(header.bytes())?;
+    let mut nonce = [0; STREAM_NONCE_BYTES];
+    read_exact(source, &mut nonce)?;
+    let aad = stream_header(header, &nonce);
+    let mut stream =
+        DecryptorBE32::<XChaCha20Poly1305>::new(key.expose_secret().into(), (&nonce).into());
+    let mut buffer = Zeroizing::new(Vec::with_capacity(header.chunk_len(0) + FILE_TAG_BYTES));
+    let last = header.chunk_indices().end - 1;
+
+    for index in 0..last {
+        buffer.resize(header.chunk_len(index) + FILE_TAG_BYTES, 0);
+        read_exact(source, &mut buffer)?;
+        stream
+            .decrypt_next_in_place(&aad, &mut *buffer)
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        destination.write_all(&buffer)?;
+    }
+    buffer.resize(header.chunk_len(last) + FILE_TAG_BYTES, 0);
+    read_exact(source, &mut buffer)?;
+    stream
+        .decrypt_last_in_place(&aad, &mut *buffer)
+        .map_err(|_| CryptoError::AuthenticationFailed)?;
+    destination.write_all(&buffer)?;
+    Ok(())
+}
+
+fn stream_header(header: &Header, nonce: &[u8; STREAM_NONCE_BYTES]) -> [u8; MAX_HEADER_BYTES] {
+    let mut bytes = [0; MAX_HEADER_BYTES];
+    bytes[..HEADER_BYTES].copy_from_slice(header.bytes());
+    bytes[HEADER_BYTES..].copy_from_slice(nonce);
+    bytes
+}
+
+fn decrypt_legacy(
+    source: &mut impl Read,
+    destination: &mut impl Write,
+    header: &Header,
+    key: &FileKey,
+) -> Result<(), CryptoError> {
     let mut buffer = Zeroizing::new(vec![0; header.chunk_len(0)]);
-    let cipher = key.cipher();
+    let cipher = Aes256Gcm::new(key.expose_secret().into());
     for index in header.chunk_indices() {
         let chunk = &mut buffer[..header.chunk_len(index)];
+        let mut tag = Tag::default();
         read_exact(source, chunk)?;
-        let (nonce, aad) = header.record_context(index);
-        let tag = cipher
-            .encrypt_inout_detached((&nonce).into(), &aad, chunk.into())
-            .map_err(|_| CryptoError::EncryptionFailed)?;
+        read_exact(source, &mut tag)?;
+        let (nonce, aad) = legacy_record_context(header, index);
+        cipher
+            .decrypt_inout_detached((&nonce).into(), &aad, chunk.into(), &tag)
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
         destination.write_all(chunk)?;
-        destination.write_all(&tag)?;
     }
-    expect_eof(source)
+    Ok(())
+}
+
+fn legacy_record_context(header: &Header, index: u64) -> ([u8; 12], [u8; HEADER_BYTES + 8]) {
+    let index = index.to_be_bytes();
+    let mut nonce = [0; 12];
+    nonce[4..].copy_from_slice(&index);
+    let mut aad = [0; HEADER_BYTES + 8];
+    aad[..HEADER_BYTES].copy_from_slice(header.bytes());
+    aad[HEADER_BYTES..].copy_from_slice(&index);
+    (nonce, aad)
 }
 
 fn read_exact(source: &mut impl Read, bytes: &mut [u8]) -> Result<(), CryptoError> {

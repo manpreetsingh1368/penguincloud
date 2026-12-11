@@ -4,7 +4,7 @@ PenguinDrive is a Rust desktop app for Linux with a macOS-inspired window and a 
 
 ## Run
 
-Use Rust 1.89 or later and a Linux desktop session with Wayland or X11 and OpenGL.
+Use Rust 1.89.0 or later and a Linux desktop session with Wayland or X11 and OpenGL.
 
 ```sh
 cargo run --locked --release
@@ -92,7 +92,8 @@ available slots.
 ## Local file encryption (Milestone 3)
 
 The [`penguincloud-crypto` crate](crates/penguincloud-crypto) implements the
-versioned local file format. `encrypt` accepts a reader and the plaintext
+versioned local file format. New files use XChaCha20-Poly1305 STREAM,
+and existing AES-GCM files remain readable. `encrypt` accepts a reader and the plaintext
 length and returns a fresh file key. `decrypt` accepts a reader and the
 expected key. Both publish to a new path in a trusted directory. Existing
 files are preserved. The file's plaintext length is visible in its header.
@@ -132,7 +133,7 @@ new hash to rotate a token.
 
 Both methods require `Authorization: Bearer <token>`. Object IDs are 32
 lowercase hex characters inside the authenticated owner's namespace. Uploads
-use `Content-Type: application/octet-stream` and raw version 1 PCFL bytes.
+use `Content-Type: application/octet-stream` and raw PCFL bytes (version 1 or 2).
 Keep the file key on the client and authenticate downloaded bytes there.
 The server checks file framing and length. It has no file key and cannot verify
 the authentication tags or attest that a malicious uploader encrypted its data.
@@ -188,3 +189,107 @@ kill -TERM "$server_pid"
 wait "$server_pid"
 cargo test --locked -p cloud-server --test objects
 ```
+
+## Linux sync daemon (Milestone 5)
+
+`linux-daemon` watches `~/PenguinCloud` and reconciles it periodically.
+Sync uses end-to-end encryption for file contents and paths. Clients
+publish immutable encrypted revisions, then verify downloads from the
+development relay. SQLite stores each client's
+verified revision history, local baselines, and any upload awaiting
+acknowledgement. While the relay is offline, files remain usable locally.
+The daemon retries with exponential backoff capped at 60 seconds.
+
+A clean file advances to a compatible remote version. The displaced inode
+is saved in the private `.penguincloud-history` directory so a concurrent
+local write is recoverable. Divergent versions go under
+`PenguinCloud Conflicts/<revision-id>/`, preserving the local main file.
+Both directories are excluded from sync. Rename and delete propagation are
+outside this version. A local deletion stays local, and a rename can publish
+the file under its new name.
+
+### Try two clients on Ubuntu
+
+Use the Ubuntu build prerequisites above and install `openssl`. Run this
+in a terminal from the repository root. Use a free loopback port if
+`127.0.0.1:8080` is already in use.
+
+```sh
+cargo build --locked -p cloud-server -p linux-daemon
+demo_dir=$(mktemp -d)
+umask 077
+owner=$(openssl rand -hex 16)
+token=$(openssl rand -hex 32)
+printf '%s\n' "$token" > "$demo_dir/token"
+openssl rand -out "$demo_dir/vault.key" 32
+hash=$(printf '%s' "$token" | sha256sum | cut -d ' ' -f 1)
+PENGUINCLOUD_OBJECT_DIR="$demo_dir/objects" \
+PENGUINCLOUD_DEV_TOKEN_HASHES="$owner=$hash" \
+  ./target/debug/cloud-server &
+relay_pid=$!
+export PENGUINCLOUD_SYNC_TOKEN_FILE="$demo_dir/token"
+export PENGUINCLOUD_SYNC_KEY_FILE="$demo_dir/vault.key"
+```
+
+After the relay logs that it is listening, sync a file from client A to B.
+
+```sh
+mkdir "$demo_dir/client-a"
+printf 'Hello from PenguinCloud\n' > "$demo_dir/client-a/hello.txt"
+PENGUINCLOUD_SYNC_ROOT="$demo_dir/client-a" PENGUINCLOUD_SYNC_STATE="$demo_dir/state-a" \
+  ./target/debug/linux-daemon --once
+PENGUINCLOUD_SYNC_ROOT="$demo_dir/client-b" PENGUINCLOUD_SYNC_STATE="$demo_dir/state-b" \
+  ./target/debug/linux-daemon --once
+cmp "$demo_dir/client-a/hello.txt" "$demo_dir/client-b/hello.txt"
+kill -TERM "$relay_pid"
+wait "$relay_pid"
+```
+
+Omit `--once` to keep the daemon running until SIGINT or SIGTERM. To use a
+different loopback port, set `PENGUINCLOUD_BIND` on the server and
+`PENGUINCLOUD_SYNC_ENDPOINT` on the daemon, for example
+`http://127.0.0.1:8081`. The default state directory is
+`${XDG_STATE_HOME:-$HOME/.local/state}/penguincloud`. Use separate roots and
+state directories for each client. Exchange the same vault key and owner
+token out of band and store both secret files outside the synced tree with
+mode `0600`. The vault key file contains exactly 32 random bytes.
+
+The daemon syncs regular UTF-8 paths, with a 32-component path limit and
+about 2 MiB of plaintext per file. Oversized files and symlinks are skipped.
+The relay still has 128 slots shared across both object namespaces and keeps
+historical revisions. The daemon uses Linux atomic rename operations, so
+keep the sync tree and its history directory on a local filesystem that
+supports them. Keep this relay on loopback for development. See the
+[daemon design and limitations](docs/linux-sync.md).
+
+```sh
+cargo test --locked -p linux-daemon
+```
+
+### Install on two Ubuntu VMs
+
+The [two-VM test guide](docs/two-vm-test.md) covers installing the amd64
+test package, sharing the test credentials, and using an SSH tunnel to keep
+the relay on loopback.
+
+To rebuild the static package on amd64 Ubuntu, install `musl-tools`,
+`binutils`, and `dpkg` alongside the build prerequisites above. Then run:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+./packaging/debian/build-test-package.sh
+```
+
+The package and its SHA-256 checksum are written to `target/packages/`.
+
+### Desktop integration
+
+Milestone 6 keeps the sync folder as a regular Linux directory. Files on
+demand and placeholder hydration remain future work and would use a
+separate filesystem design such as FUSE.
+
+### Dependency checks and license
+
+CI checks the workspace on Rust 1.89.0, runs tests and strict Clippy on
+stable, and runs `cargo audit` and `cargo deny --locked check`.
+The project is licensed under [Apache-2.0](LICENSE).

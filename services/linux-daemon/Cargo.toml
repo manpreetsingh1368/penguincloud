@@ -1,0 +1,30 @@
+[package]
+name = "linux-daemon"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
+hex = "0.4"
+hkdf = "0.12"
+notify = "8.2"
+penguincloud-crypto = { path = "../../crates/penguincloud-crypto" }
+penguincloud-protocol = { path = "../../crates/penguincloud-protocol" }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+rustix = { version = "1", features = ["fs"] }
+serde_json = "1"
+sha2 = "0.10"
+signal-hook = "0.3"
+tempfile = "3"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json"] }
+zeroize = "1"
+
+[dev-dependencies]
+cloud-server = { path = "../cloud-server" }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }

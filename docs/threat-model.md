@@ -2,7 +2,8 @@
 
 This is the design for encrypted storage and sync. The backend serves
 loopback probes and optional development object storage with bearer-token
-authorization. It checks object framing and keeps file keys on clients.
+authorization, including an encrypted revision journal for the Linux daemon.
+It checks object framing. Clients handle all file keys and plaintext.
 The existing desktop app
 stores local password and recovery-code hashes and exposes an ordinary local
 folder. Its credentials and recovery codes do not unlock the future vault.
@@ -20,6 +21,16 @@ folder. Its credentials and recovery codes do not unlock the future vault.
 Assets include plaintext content and filenames, directory structure, file keys,
 vault keys, device private keys, local unlock passphrases, recovery material,
 account credentials, and the integrity and availability of file history.
+
+## Metadata confidentiality
+
+| Kept inside authenticated encryption or on the client | Observable by the development relay |
+| --- | --- |
+| File contents, names, relative paths and directory structure, file and ciphertext digests, parent revision links, and unwrapped file keys. Filesystem modification times currently stay local. Future manifest timestamps belong inside encryption. | Opaque IDs, owner association, object and metadata lengths, object counts, request times, traffic volume, access patterns, and observable retention history. The PCFL prefix exposes exact file length. The encrypted metadata length also lets an observer infer the path's byte length. |
+
+A storage operator can record its own arrival and access timestamps. They
+differ from local file modification times. The protocol uses no padding or
+traffic shaping, and observers can correlate activity by time and size.
 
 ## Threats and residual exposure
 

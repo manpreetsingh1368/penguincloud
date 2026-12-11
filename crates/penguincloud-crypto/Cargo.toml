@@ -2,10 +2,13 @@
 name = "penguincloud-crypto"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
+aead-stream = { version = "0.6", features = ["alloc"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
 penguincloud-protocol = { path = "../penguincloud-protocol" }
 rand = "0.8"
 tempfile = "3"

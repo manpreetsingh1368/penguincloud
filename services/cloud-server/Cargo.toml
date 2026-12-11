@@ -2,7 +2,8 @@
 name = "cloud-server"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }

@@ -2,7 +2,7 @@ use std::{fs, io, path::Path};
 
 use penguincloud_crypto::{CryptoError, FileKey, MAX_PLAINTEXT_BYTES, decrypt, encrypt};
 
-const HEADER_BYTES: usize = 16;
+use penguincloud_protocol::{HEADER_BYTES, MAX_HEADER_BYTES};
 const CHUNK_BYTES: usize = 1024 * 1024;
 const RECORD_BYTES: usize = CHUNK_BYTES + 16;
 
@@ -71,10 +71,15 @@ fn rejects_mutation_reordering_duplication_and_extra_records() {
     )
     .unwrap();
     let encrypted = fs::read(&encrypted_path).unwrap();
-    let (header, records) = encrypted.split_at(HEADER_BYTES);
+    let (header, records) = encrypted.split_at(MAX_HEADER_BYTES);
     let (first, second) = records.split_at(RECORD_BYTES);
 
-    for offset in [HEADER_BYTES - 1, HEADER_BYTES, encrypted.len() - 1] {
+    for offset in [
+        HEADER_BYTES - 1,
+        HEADER_BYTES,
+        MAX_HEADER_BYTES,
+        encrypted.len() - 1,
+    ] {
         let mut modified = encrypted.clone();
         modified[offset] ^= 1;
         assert_rejected(&modified, &key, &output, &CryptoError::AuthenticationFailed);

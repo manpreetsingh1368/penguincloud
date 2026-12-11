@@ -29,46 +29,47 @@ byte handling and the envelope wire encoding before implementing portable
 unlock. [RFC 9106 §7.4](https://www.rfc-editor.org/rfc/rfc9106.html#section-7.4)
 · [NIST SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final)
 
-## Version 1 local file format
+## PCFL file format
 
-The file starts with this 16-byte header. Integers use unsigned big-endian
-encoding.
+New writes use version 2 with RustCrypto's STREAM BE32 construction over
+XChaCha20-Poly1305. Both supported versions start with the following
+16-byte prefix. Integers use unsigned big-endian encoding.
 
 | Offset | Size in bytes | Field |
 | --- | --- | --- |
 | 0 | 4 | ASCII magic `PCFL` |
-| 4 | 2 | File format version, `1` |
-| 6 | 2 | Algorithm suite, `1` for AES-256-GCM with 128-bit tags and 1 MiB chunks |
-| 8 | 8 | Plaintext length in bytes, at most 16 GiB |
+| 4 | 2 | File format version |
+| 6 | 2 | Algorithm suite |
+| 8 | 8 | Plaintext length, limited to 16 GiB |
 
-After the header, write each AES-GCM ciphertext followed by its 16-byte tag,
-in ascending zero-based chunk order. All chunks except the last contain
-1 MiB of plaintext. Infer the last length and chunk count from the plaintext
-length. An empty file has one zero-length plaintext chunk and its tag. An
-exact multiple of 1 MiB uses a full-size final chunk. The writer needs the
-plaintext length before encryption and must discard the output if the source
-ends early or has extra bytes. The nonce is four zero
-bytes followed by the eight-byte chunk index. Associated data is the exact
-16-byte header followed by the same eight-byte chunk index. The file key
-belongs to one encryption attempt and is supplied separately to the reader.
-Never use it for another file, another version, or any other AEAD purpose.
-This gives a distinct 96-bit nonce to every invocation under that key. The
-format limit caps the number of chunks per key at 16,384. [NIST SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final)
+Version 2 uses suite 2 and appends a random 19-byte STREAM nonce prefix,
+forming a 35-byte header. The library forms each 24-byte XChaCha20 nonce
+from that prefix, a 32-bit chunk counter, and a final-record flag. The
+entire 35-byte header is associated data for every record. Each encrypt
+attempt uses a fresh OS-generated 256-bit key and nonce prefix.
+[RustCrypto AEAD-STREAM](https://docs.rs/aead-stream/0.6.0/aead_stream/)
+· [STREAM construction](https://eprint.iacr.org/2015/189)
 
-The reader checks the magic, version, suite, and size cap before allocating
-buffers. It processes one chunk at a time and verifies each tag before staging
-that chunk. Reject short data, extra bytes, invalid tags, and unsupported
-formats. Publish plaintext only after authenticating the entire file and
-confirming EOF. Destination staging must be private and failures must leave
-the previous destination intact. The header is authenticated but visible.
-Whole-object replacement and replay require the trusted expected key and the
-manifest binding described below.
+Records consist of ciphertext and a full 16-byte tag. The chunk size is
+1 MiB. Infer the number and size of chunks from the plaintext length.
+An empty file has one authenticated, zero-length final record. For an
+exact multiple of 1 MiB, the last full record carries the final flag.
+The library authenticates order and finality. The reader also requires
+exact lengths and EOF. It rejects truncation, extra bytes, a missing final
+flag, wrong keys, and invalid tags before publishing the plaintext.
 
-The [interoperability vectors](../crates/penguincloud-crypto/src/vectors.rs)
-check the SHA-256 digests of complete encrypted files generated independently
-with Python's `cryptography` AESGCM implementation. The test key byte at index
-`i` equals `i`, and plaintext byte `i` equals `i mod 251`. The lengths are 0,
-13, 1,048,576 and 1,048,593 bytes. This fixed key is for test vectors only.
+Version 1 with suite 1 remains readable. Its header contains only the
+16-byte prefix. It uses AES-256-GCM and the same chunk sizing. Each nonce
+is four zero bytes followed by the eight-byte chunk index. Associated
+data is the prefix followed by that index. Readers enforce the
+authenticated length, tags, and EOF. PenguinCloud no longer writes
+version 1. [NIST SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final)
+
+The [interoperability tests](../crates/penguincloud-crypto/src/vectors.rs)
+cover empty, single-record, exact-boundary, and multi-record files against
+reference digests from independent AES-GCM and XChaCha20-Poly1305
+implementations. Separate rejection tests exercise reordering, duplication,
+truncation, and a nonfinal last record.
 
 ### Local API and staging
 
@@ -108,10 +109,17 @@ unknown algorithms, and versions outside the client's allowed policy.
 
 ## Post-quantum migration
 
-Treat ML-KEM-768 as a candidate for future key establishment under
-[FIPS 203](https://csrc.nist.gov/pubs/fips/203/final). It does not authenticate
-devices, replace signatures, or change the file cipher. Preserve independent
-version and algorithm identifiers for file encryption, key envelopes, and
+Plan future hybrid key establishment that combines ML-KEM-768 and X25519
+using a published construction appropriate to the protocol. The design goal
+is to retain confidentiality when one component remains secure under the
+construction's assumptions. RFC 10024 specifies such a group for TLS.
+For device key envelopes, select and independently review a hybrid KEM and
+its authenticated enrollment protocol before implementation. Hybrid key
+establishment leaves device authentication and file encryption separate.
+[FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)
+· [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)
+
+Preserve independent version and algorithm identifiers for file encryption, key envelopes, and
 device signatures. A migration must authenticate capability and suite
 selection, define downgrade handling and trust-anchor rollover, and account
 for older recorded envelopes. Rewrapping alone does not protect data when an
